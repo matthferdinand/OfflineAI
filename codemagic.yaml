@@ -1,0 +1,60 @@
+workflows:
+  ios-unsigned-ipa:
+    name: iOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: OfflineAIChat.xcodeproj
+        XCODE_SCHEME: OfflineAIChat
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          set -e
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          set -e
+          xcodegen generate
+      - name: Resolve Swift packages (downloads llama.cpp XCFramework)
+        script: |
+          set -e
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData"
+      - name: Build unsigned Release app
+        script: |
+          set -eo pipefail
+          mkdir -p "$CM_BUILD_DIR/build"
+          xcodebuild build \
+            -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$CM_BUILD_DIR/build/xcodebuild.log" | grep -E "(error:|BUILD )" || {
+              tail -n 100 "$CM_BUILD_DIR/build/xcodebuild.log"
+              exit 1
+            }
+      - name: Package IPA
+        script: |
+          set -e
+          APP="$CM_BUILD_DIR/build/DerivedData/Build/Products/Release-iphoneos/OfflineAIChat.app"
+          test -d "$APP" || { echo "App bundle not found at $APP"; exit 1; }
+          # A missing framework would only show up as a crash on launch, so fail here instead.
+          test -d "$APP/Frameworks/llama.framework" || { echo "llama.framework was not embedded"; ls -R "$APP"; exit 1; }
+          cd "$CM_BUILD_DIR/build"
+          rm -rf Payload OfflineAIChat.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry OfflineAIChat.ipa Payload
+          ls -lh OfflineAIChat.ipa
+    artifacts:
+      - build/OfflineAIChat.ipa
+      - build/xcodebuild.log

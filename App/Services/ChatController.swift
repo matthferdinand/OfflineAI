@@ -1,0 +1,148 @@
+import Foundation
+import Observation
+
+/// Drives generation: one reply at a time, streamed into the store.
+@MainActor
+@Observable
+final class ChatController {
+    /// Character whose reply is being generated, if any.
+    private(set) var activeChat: UUID?
+    private(set) var activeMessage: UUID?
+    var errorMessage: String?
+
+    var isGenerating: Bool { activeChat != nil }
+
+    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let library: ModelLibrary
+    @ObservationIgnored private let engine = LlamaEngine()
+    @ObservationIgnored private var cancelToken: CancelToken?
+
+    init(store: AppStore, library: ModelLibrary) {
+        self.store = store
+        self.library = library
+    }
+
+    /// Returns false if nothing was sent, so the input field keeps the text.
+    @discardableResult
+    func send(_ text: String, to chatID: UUID) -> Bool {
+        let text = text.trimmed
+        guard !text.isEmpty, !isGenerating, selectedModel() != nil else { return false }
+        store.append(ChatMessage(role: .user, variants: [text]), to: chatID)
+        store.saveChat(chatID)
+
+        let reply = ChatMessage(role: .assistant, variants: [""])
+        store.append(reply, to: chatID)
+        generate(reply.id, in: chatID)
+        return true
+    }
+
+    /// Adds another alternative to the latest AI reply.
+    func regenerate(_ messageID: UUID, in chatID: UUID) {
+        guard !isGenerating, selectedModel() != nil else { return }
+        store.update(messageID, in: chatID) { message in
+            message.variants.append("")
+            message.selected = message.variants.count - 1
+        }
+        generate(messageID, in: chatID)
+    }
+
+    /// Replies to a user message that has no answer yet (after a delete or an error).
+    func reply(in chatID: UUID) {
+        guard !isGenerating, selectedModel() != nil else { return }
+        let message = ChatMessage(role: .assistant, variants: [""])
+        store.append(message, to: chatID)
+        generate(message.id, in: chatID)
+    }
+
+    func stop() {
+        cancelToken?.cancel()
+    }
+
+    func unloadModel() {
+        stop()
+        engine.unload()
+    }
+
+    private func selectedModel() -> ModelFile? {
+        guard let model = library.model(named: store.settings.modelFile) else {
+            errorMessage = EngineError.noModel.errorDescription
+            return nil
+        }
+        // A model bigger than most of the RAM gets the app killed by iOS, so refuse it up front.
+        let ram = Int64(ProcessInfo.processInfo.physicalMemory)
+        if model.size > ram / 10 * 7 {
+            errorMessage = "\(model.id) (\(model.sizeText)) is too large for this iPhone's memory. Use a smaller quantization or model."
+            return nil
+        }
+        return model
+    }
+
+    private func generate(_ messageID: UUID, in chatID: UUID) {
+        guard let model = selectedModel(), let card = store.character(chatID) else { return }
+
+        // History is everything before the reply being written.
+        let history = Array(store.messages(for: chatID).prefix { $0.id != messageID })
+        let request = PromptBuilder.request(character: card, persona: store.activePersona, messages: history)
+
+        let settings = store.settings
+        let sampling = SamplingParameters(
+            temperature: Float(settings.temperature),
+            topP: Float(settings.topP),
+            repeatPenalty: Float(settings.repeatPenalty),
+            maxContext: min(settings.maxContext, DeviceLimits.maxContext),
+            maxReply: settings.maxReply
+        )
+
+        let token = CancelToken()
+        cancelToken = token
+        activeChat = chatID
+        activeMessage = messageID
+        errorMessage = nil
+
+        let stream = engine.generate(modelPath: model.url.path, prompt: request, sampling: sampling, cancel: token)
+        Task {
+            do {
+                for try await piece in stream {
+                    store.update(messageID, in: chatID) { $0.text += piece }
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            finish(messageID, in: chatID)
+        }
+    }
+
+    private func finish(_ messageID: UUID, in chatID: UUID) {
+        var removeMessage = false
+        store.update(messageID, in: chatID) { message in
+            let text = message.text.trimmed
+            if !text.isEmpty {
+                message.text = text
+            } else if message.variants.count > 1 {
+                // Nothing was generated: drop the empty alternative.
+                message.variants.remove(at: message.selected)
+                message.selected = message.variants.count - 1
+            } else {
+                removeMessage = true
+            }
+        }
+        if removeMessage {
+            store.deleteMessage(messageID, in: chatID)
+        } else {
+            store.saveChat(chatID)
+        }
+        activeChat = nil
+        activeMessage = nil
+        cancelToken = nil
+    }
+}
+
+enum DeviceLimits {
+    /// Upper bound for the context slider, so a large value cannot exhaust RAM.
+    static var maxContext: Int {
+        let gigabytes = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        if gigabytes < 5 { return 2048 }
+        if gigabytes < 7 { return 4096 }
+        return 8192
+    }
+}
