@@ -6,7 +6,7 @@ enum MemorySummary {
     static func make(from message: String, speaker: String, limit: Int = 200) -> String {
         // Prefer what was said over *actions*.
         let parts = message.replacingOccurrences(of: "**", with: "*").components(separatedBy: "*")
-        var spoken = parts.enumerated().filter { $0.offset % 2 == 0 }.map(\.element).joined(separator: " ")
+        var spoken = parts.enumerated().filter { $0.offset % 2 == 0 }.map { $0.element }.joined(separator: " ")
         if spoken.trimmed.isEmpty { spoken = parts.joined(separator: " ") }
         let flat = spoken.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 

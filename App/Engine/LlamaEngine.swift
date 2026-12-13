@@ -1,6 +1,5 @@
 import Foundation
 import llama
-import os.proc
 
 /// Thread-safe stop flag shared between the UI and the inference queue.
 final class CancelToken: @unchecked Sendable {
