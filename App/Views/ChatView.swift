@@ -63,7 +63,7 @@ struct ChatView: View {
                     Button("Persona: \(store.activePersona.name)", systemImage: "person.circle") {
                         showPersonas = true
                     }
-                    Button("Sampling", systemImage: "slider.horizontal.3") { showSampling = true }
+                    Button("Chat Settings", systemImage: "slider.horizontal.3") { showSampling = true }
                     Button("Restart chat", systemImage: "trash", role: .destructive) { confirmReset = true }
                 }
             }
@@ -71,8 +71,7 @@ struct ChatView: View {
         .onAppear { store.openChat(characterID) }
         .sheet(item: $editing) { message in
             MessageEditorView(text: message.text) { newText in
-                store.update(message.id, in: characterID) { $0.text = newText }
-                store.saveChat(characterID)
+                store.editMessage(message.id, in: characterID, text: newText)
             }
         }
         .sheet(isPresented: $showPersonas) {

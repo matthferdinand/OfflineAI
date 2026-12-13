@@ -74,7 +74,9 @@ struct AppSettings: Codable {
     var temperature = 0.8
     var topP = 0.95
     var repeatPenalty = 1.1
-    var maxContext = 2048
+    /// nil means automatic, depending on the model size.
+    var contextTokens: Int?
+    var autoSummarize = true
     var maxReply = 400
     var personaID: UUID?
     var modelFile: String?
@@ -82,16 +84,47 @@ struct AppSettings: Codable {
 
     init() {}
 
+    private enum OldKeys: String, CodingKey {
+        case maxContext
+    }
+
+    static let maxContextTokens = 8192
+
+    func contextSize(modelBytes: Int64?) -> Int {
+        if let contextTokens { return min(contextTokens, Self.maxContextTokens) }
+        guard let modelBytes else { return 4096 }
+        return modelBytes < 3_500_000_000 ? 6144 : 4096
+    }
+
     // Decode field by field so settings saved by an older version keep working.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         temperature = try values.decodeIfPresent(Double.self, forKey: .temperature) ?? 0.8
         topP = try values.decodeIfPresent(Double.self, forKey: .topP) ?? 0.95
         repeatPenalty = try values.decodeIfPresent(Double.self, forKey: .repeatPenalty) ?? 1.1
-        maxContext = try values.decodeIfPresent(Int.self, forKey: .maxContext) ?? 2048
+        contextTokens = try values.decodeIfPresent(Int.self, forKey: .contextTokens)
+        if contextTokens == nil {
+            // Keep a size chosen in an earlier version; 2048 was just the old default.
+            let old = try decoder.container(keyedBy: OldKeys.self).decodeIfPresent(Int.self, forKey: .maxContext)
+            if old != 2048 { contextTokens = old }
+        }
+        autoSummarize = try values.decodeIfPresent(Bool.self, forKey: .autoSummarize) ?? true
         maxReply = try values.decodeIfPresent(Int.self, forKey: .maxReply) ?? 400
         personaID = try values.decodeIfPresent(UUID.self, forKey: .personaID)
         modelFile = try values.decodeIfPresent(String.self, forKey: .modelFile)
         lockEnabled = try values.decodeIfPresent(Bool.self, forKey: .lockEnabled) ?? false
     }
+}
+
+/// What is remembered about a chat besides its messages.
+struct ChatSession: Codable, Sendable {
+    /// Summary of older messages that no longer fit into the context.
+    var rollingSummary = ""
+    /// The first message that is not part of the summary yet.
+    var summarizedThroughID: UUID?
+    /// The oldest message still sent to the model.
+    var firstKeptID: UUID?
+    var includeExamples = true
+    /// Context size the trimming point was chosen for.
+    var contextSize = 0
 }

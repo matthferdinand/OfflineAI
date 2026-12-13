@@ -12,6 +12,8 @@ final class AppStore {
     private(set) var chats: [UUID: [ChatMessage]] = [:]
 
     @ObservationIgnored private let root: URL
+    /// Counts edits that made a chat's summary or trimming point outdated.
+    @ObservationIgnored private var sessionRevisions: [UUID: Int] = [:]
 
     init() {
         root = URL.applicationSupportDirectory.appending(path: "OfflineAIChat", directoryHint: .isDirectory)
@@ -56,6 +58,7 @@ final class AppStore {
         characters.removeAll { $0.id == id }
         chats[id] = nil
         try? FileManager.default.removeItem(at: chatURL(id))
+        removeSession(id)
         saveCharacters()
     }
 
@@ -108,6 +111,7 @@ final class AppStore {
     }
 
     func resetChat(_ id: UUID) {
+        removeSession(id)
         chats[id] = greetingMessages(for: id)
         saveChat(id)
     }
@@ -129,9 +133,60 @@ final class AppStore {
         change(&chats[id]![index])
     }
 
+    /// An edit by the user (streaming uses `update`).
+    func editMessage(_ messageID: UUID, in id: UUID, text: String) {
+        historyWillChange(at: messageID, in: id, removing: false)
+        update(messageID, in: id) { $0.text = text }
+        saveChat(id)
+    }
+
     func deleteMessage(_ messageID: UUID, in id: UUID) {
+        historyWillChange(at: messageID, in: id, removing: true)
         chats[id]?.removeAll { $0.id == messageID }
         saveChat(id)
+    }
+
+    // MARK: - Chat session
+
+    func session(for id: UUID) -> ChatSession {
+        load(ChatSession.self, from: sessionName(id)) ?? ChatSession()
+    }
+
+    func saveSession(_ session: ChatSession, for id: UUID) {
+        save(session, to: sessionName(id))
+    }
+
+    func sessionRevision(_ id: UUID) -> Int {
+        sessionRevisions[id, default: 0]
+    }
+
+    private func sessionName(_ id: UUID) -> String { "chats/\(id.uuidString).session.json" }
+
+    private func removeSession(_ id: UUID) {
+        sessionRevisions[id, default: 0] += 1
+        try? FileManager.default.removeItem(at: root.appending(path: sessionName(id)))
+    }
+
+    private func historyWillChange(at messageID: UUID, in id: UUID, removing: Bool) {
+        let messages = chats[id] ?? []
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        var state = self.session(for: id)
+        let summarizedEnd = messages.firstIndex { $0.id == state.summarizedThroughID }
+
+        if let summarizedEnd, index < summarizedEnd {
+            // The summary describes the old text: rebuild it from the messages next time.
+            state.rollingSummary = ""
+            state.summarizedThroughID = nil
+            state.firstKeptID = nil
+        } else if removing {
+            let next = messages.indices.contains(index + 1) ? messages[index + 1].id : nil
+            if state.firstKeptID == messageID { state.firstKeptID = next }
+            if state.summarizedThroughID == messageID { state.summarizedThroughID = next }
+        } else {
+            return
+        }
+        sessionRevisions[id, default: 0] += 1
+        saveSession(state, for: id)
     }
 
     // MARK: - Disk

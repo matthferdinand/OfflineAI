@@ -74,6 +74,15 @@ struct SamplingParameters: Sendable {
     var maxReply: Int
 }
 
+/// What the engine reports while it works on one reply.
+enum EngineEvent: Sendable {
+    case text(String)
+    /// The trimming point or the story summary changed and should be saved with the chat.
+    case session(ChatSession)
+    /// Something went wrong that did not stop the reply.
+    case notice(String)
+}
+
 /// Wrapper around the llama.cpp C API.
 ///
 /// Every llama call runs on one private serial queue: a llama_context is not thread safe, and
@@ -87,6 +96,8 @@ final class LlamaEngine: @unchecked Sendable {
     private var batch: OpaquePointer?
     private var loadedPath: String?
     private var requestedContext = 0
+    /// The tokens in the KV cache, in order. A new prompt only decodes what differs from them.
+    private var cached: [llama_token] = []
 
     private static let batchSize = 512
 
@@ -112,6 +123,7 @@ final class LlamaEngine: @unchecked Sendable {
         batch = nil
         context = nil
         requestedContext = 0
+        cached = []
     }
 
     private func freeModel() {
@@ -153,12 +165,27 @@ final class LlamaEngine: @unchecked Sendable {
         params.n_threads = threads
         params.n_threads_batch = threads
 
-        guard let created = llama_init_from_model(model, params) else {
+        // An 8-bit KV cache needs about half the memory of the default 16-bit one.
+        // llama.cpp only allows a quantized V cache together with Flash Attention.
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        params.type_k = GGML_TYPE_Q8_0
+        params.type_v = GGML_TYPE_Q8_0
+        var created = llama_init_from_model(model, params)
+
+        if created == nil {
+            // Some model architectures cannot use a quantized cache.
+            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
+            params.type_k = GGML_TYPE_F16
+            params.type_v = GGML_TYPE_F16
+            created = llama_init_from_model(model, params)
+        }
+
+        guard let ready = created else {
             throw EngineError.detailed(
                 "Could not create a \(size)-token context, most likely out of memory. Lower “Max Context Tokens” or use a smaller model.")
         }
-        context = created
-        batch = llama_batch_ext_init(created)
+        context = ready
+        batch = llama_batch_ext_init(ready)
         requestedContext = size
     }
 
@@ -169,15 +196,18 @@ final class LlamaEngine: @unchecked Sendable {
     func generate(
         modelPath: String,
         prompt: PromptRequest,
+        session: ChatSession,
+        summarize: Bool,
         sampling: SamplingParameters,
         cancel: CancelToken
-    ) -> AsyncThrowingStream<String, Error> {
+    ) -> AsyncThrowingStream<EngineEvent, Error> {
         AsyncThrowingStream { continuation in
             continuation.onTermination = { _ in cancel.cancel() }
             queue.async {
                 LlamaLog.shared.clear()
                 do {
-                    try self.run(modelPath: modelPath, request: prompt, sampling: sampling, cancel: cancel) {
+                    try self.run(modelPath: modelPath, request: prompt, session: session,
+                                 summarize: summarize, sampling: sampling, cancel: cancel) {
                         continuation.yield($0)
                     }
                     continuation.finish()
@@ -193,33 +223,45 @@ final class LlamaEngine: @unchecked Sendable {
     private func run(
         modelPath: String,
         request: PromptRequest,
+        session: ChatSession,
+        summarize: Bool,
         sampling: SamplingParameters,
         cancel: CancelToken,
-        emit: (String) -> Void
+        send: (EngineEvent) -> Void
     ) throws {
         if cancel.isCancelled { return }
         try loadModel(path: modelPath)
         try ensureContext(size: sampling.maxContext)
-        guard let model, let context, let batch else { throw EngineError.noModel }
+        guard let context else { throw EngineError.noModel }
         if cancel.isCancelled { return }
 
-        let vocab: OpaquePointer = llama_model_get_vocab(model)
         let contextSize = Int(llama_n_ctx(context))
         let replyBudget = max(16, min(sampling.maxReply, contextSize / 2))
 
-        let tokens = try fittedPrompt(request, vocab: vocab, limit: contextSize - replyBudget - 4)
+        guard let tokens = try fit(
+            request, session: session, summarize: summarize, contextSize: contextSize,
+            limit: contextSize - replyBudget - 4, sampling: sampling, cancel: cancel, send: send)
+        else { return }
 
-        // Every reply starts from an empty KV cache.
-        llama_memory_clear(llama_get_memory(context), true)
+        try complete(tokens, maxTokens: replyBudget, sampling: sampling,
+                     stops: request.stopSequences, cancel: cancel) { send(.text($0)) }
+    }
 
-        let chunk = max(1, Int(llama_n_ubatch(context)))
-        var position = 0
-        while position < tokens.count {
-            if cancel.isCancelled { return }
-            let end = min(position + chunk, tokens.count)
-            try decode(Array(tokens[position..<end]), at: position, context: context, batch: batch)
-            position = end
-        }
+    /// Feeds the prompt and samples up to `maxTokens` tokens of an answer.
+    private func complete(
+        _ tokens: [llama_token],
+        maxTokens: Int,
+        sampling: SamplingParameters,
+        stops: [String],
+        cancel: CancelToken,
+        emit: (String) -> Void
+    ) throws {
+        try feed(tokens, cancel: cancel)
+        if cancel.isCancelled { return }
+
+        guard let model, let context else { throw EngineError.noModel }
+        let vocab: OpaquePointer = llama_model_get_vocab(model)
+        let contextSize = Int(llama_n_ctx(context))
 
         // GPU work is asynchronous: a failure only shows up once the result is read.
         guard let logits = llama_get_logits_ith(context, -1), !logits[0].isNaN else {
@@ -235,14 +277,14 @@ final class LlamaEngine: @unchecked Sendable {
         }
 
         var text = UTF8Accumulator()
-        var filter = StopSequenceFilter(stops: request.stopSequences)
+        var filter = StopSequenceFilter(stops: stops)
         var sawText = false
         var emitted = false
         var earlyEnds = 0
         var sampled: [llama_token] = []
         var ending = "the reply limit was reached"
 
-        while sampled.count < replyBudget {
+        while sampled.count < maxTokens {
             if cancel.isCancelled { return }
 
             let token = llama_sampler_sample(chain, context, -1)
@@ -272,12 +314,11 @@ final class LlamaEngine: @unchecked Sendable {
                 break
             }
 
-            if position + 1 >= contextSize {
+            if cached.count + 1 >= contextSize {
                 ending = "the context is full"
                 break
             }
-            try decode([token], at: position, context: context, batch: batch)
-            position += 1
+            try decode([token])
         }
 
         let rest = filter.flush()
@@ -293,47 +334,43 @@ final class LlamaEngine: @unchecked Sendable {
         }
     }
 
-    /// Renders the prompt, dropping the oldest messages until it fits into `limit` tokens.
-    private func fittedPrompt(_ request: PromptRequest, vocab: OpaquePointer, limit: Int) throws -> [llama_token] {
-        func render(dropping: Int, examples: Bool) throws -> [llama_token] {
-            let turns = request.turns(dropping: dropping, includeExamples: examples)
-            let prompt = applyTemplate(turns)
-            let tokens = tokenize(prompt, vocab: vocab)
-            if tokens.isEmpty {
-                throw EngineError.detailed("Tokenization returned 0 tokens for a prompt of \(prompt.utf8.count) bytes.")
-            }
-            return tokens
+    // MARK: - KV cache
+
+    /// Decodes the part of `tokens` that is not in the KV cache yet.
+    private func feed(_ tokens: [llama_token], cancel: CancelToken) throws {
+        guard let context else { throw EngineError.noModel }
+
+        var common = 0
+        while common < cached.count, common < tokens.count, cached[common] == tokens[common] {
+            common += 1
+        }
+        // At least one token must be decoded again to get fresh logits.
+        common = min(common, max(0, tokens.count - 1))
+
+        let memory = llama_get_memory(context)
+        if common > 0,
+           llama_memory_seq_rm(memory, 0, llama_pos(common), -1),
+           llama_memory_seq_pos_max(memory, 0) == llama_pos(common - 1) {
+            cached.removeSubrange(common...)
+        } else {
+            // Nothing to reuse, or this architecture cannot drop just the end of the cache.
+            llama_memory_clear(memory, true)
+            cached = []
         }
 
-        let full = try render(dropping: 0, examples: true)
-        if full.count <= limit { return full }
-
-        // The newest message is always kept.
-        let maxDrop = max(0, request.history.count - 1)
-        var smallest = full.count
-        for examples in [true, false] {
-            // Binary search for the smallest number of dropped messages that fits.
-            var low = 0
-            var high = maxDrop
-            var best: [llama_token]?
-            while low <= high {
-                let mid = (low + high) / 2
-                let candidate = try render(dropping: mid, examples: examples)
-                smallest = min(smallest, candidate.count)
-                if candidate.count <= limit {
-                    best = candidate
-                    high = mid - 1
-                } else {
-                    low = mid + 1
-                }
-            }
-            if let best { return best }
+        let chunk = max(1, Int(llama_n_ubatch(context)))
+        while cached.count < tokens.count {
+            if cancel.isCancelled { return }
+            let start = cached.count
+            try decode(Array(tokens[start..<min(start + chunk, tokens.count)]))
         }
-        throw EngineError(message:
-            "The character card, core memories and your last message need \(smallest) tokens, but only \(limit) are available. Raise “Max Context Tokens” or shorten them.")
     }
 
-    private func decode(_ tokens: [llama_token], at position: Int, context: OpaquePointer, batch: OpaquePointer) throws {
+    /// Appends `tokens` to the KV cache.
+    private func decode(_ tokens: [llama_token]) throws {
+        guard let context, let batch else { throw EngineError.noModel }
+        let position = cached.count
+
         llama_batch_ext_clear(batch)
         for (offset, token) in tokens.enumerated() {
             let index = llama_batch_ext_add_token(batch, 0, token)
@@ -356,9 +393,192 @@ final class LlamaEngine: @unchecked Sendable {
             case -3: meaning = "GPU/CPU compute failed"
             default: meaning = "fatal error"
             }
+            // The cache may now hold part of the batch, so it no longer matches `cached`.
+            llama_memory_clear(llama_get_memory(context), true)
+            cached = []
             throw EngineError.detailed(
                 "llama_decode failed with code \(status) (\(meaning)) at token \(position), batch of \(tokens.count).")
         }
+        cached.append(contentsOf: tokens)
+    }
+
+    // MARK: - Fitting the chat into the context
+
+    /// Builds the prompt, trimming and summarizing old messages when it no longer fits.
+    /// Returns nil if cancelled.
+    ///
+    /// The oldest kept message stays the same from reply to reply, so the KV cache can be
+    /// reused. When the chat overflows, about a quarter of the context is freed at once.
+    private func fit(
+        _ request: PromptRequest,
+        session saved: ChatSession,
+        summarize: Bool,
+        contextSize: Int,
+        limit: Int,
+        sampling: SamplingParameters,
+        cancel: CancelToken,
+        send: (EngineEvent) -> Void
+    ) throws -> [llama_token]? {
+        var session = saved
+        if session.contextSize != contextSize {
+            // A different size: start over with as much history as fits.
+            session.contextSize = contextSize
+            session.firstKeptID = nil
+            session.includeExamples = true
+        }
+
+        let history = request.history
+        func position(of id: UUID?) -> Int? {
+            guard let id else { return nil }
+            return history.firstIndex { $0.id == id }
+        }
+        let drop = position(of: session.firstKeptID) ?? 0
+
+        func render(_ dropping: Int, _ examples: Bool, _ summary: String) throws -> [llama_token] {
+            let turns = request.turns(dropping: dropping, includeExamples: examples, summary: summary)
+            return try promptTokens(turns)
+        }
+
+        let summary = summarize && drop > 0 ? session.rollingSummary : ""
+        let current = try render(drop, session.includeExamples, summary)
+        if current.count <= limit {
+            send(.session(session))
+            return current
+        }
+
+        // The newest message is always kept.
+        let maxDrop = max(drop, history.count - 1)
+        func smallestDrop(examples: Bool, limit: Int) throws -> Int? {
+            var low = drop
+            var high = maxDrop
+            var best: Int?
+            while low <= high {
+                let mid = (low + high) / 2
+                if try render(mid, examples, "").count <= limit {
+                    best = mid
+                    high = mid - 1
+                } else {
+                    low = mid + 1
+                }
+            }
+            return best
+        }
+
+        let summaryTokens = max(128, min(320, contextSize / 10))
+        let reserve = summarize ? summaryTokens + 32 : 0
+        let target = limit - limit / 4 - reserve
+
+        let newDrop: Int
+        let examples: Bool
+        if let found = try smallestDrop(examples: true, limit: target) {
+            newDrop = found
+            examples = true
+        } else if let found = try smallestDrop(examples: false, limit: target) {
+            newDrop = found
+            examples = false
+        } else {
+            newDrop = try smallestDrop(examples: false, limit: limit - reserve) ?? maxDrop
+            examples = false
+        }
+
+        if summarize {
+            let start = position(of: session.summarizedThroughID) ?? 0
+            if newDrop > start {
+                do {
+                    let updated = try summarized(
+                        history[start..<newDrop], previous: session.rollingSummary, request: request,
+                        contextSize: contextSize, maxTokens: summaryTokens, sampling: sampling, cancel: cancel)
+                    if cancel.isCancelled { return nil }
+                    session.rollingSummary = updated
+                    session.summarizedThroughID = history[newDrop].id
+                } catch {
+                    // The reply matters more. These messages are tried again at the next trim.
+                    send(.notice("Older messages could not be summarized: \(error.localizedDescription)"))
+                    freeContext()
+                    try ensureContext(size: contextSize)
+                }
+            }
+        }
+
+        let kept = summarize && newDrop > 0 ? session.rollingSummary : ""
+        var tokens = try render(newDrop, examples, kept)
+        if tokens.count > limit, !kept.isEmpty {
+            tokens = try render(newDrop, examples, "")
+        }
+        if tokens.count > limit {
+            throw EngineError(message:
+                "The character card, core memories and your last message need \(tokens.count) tokens, but only \(limit) are available. Raise “Max Context Tokens” or shorten them.")
+        }
+
+        session.firstKeptID = history.indices.contains(newDrop) ? history[newDrop].id : nil
+        session.includeExamples = examples
+        send(.session(session))
+        return tokens
+    }
+
+    /// Folds `messages` into the story summary, in several passes if they are long.
+    private func summarized(
+        _ messages: ArraySlice<PromptTurn>,
+        previous: String,
+        request: PromptRequest,
+        contextSize: Int,
+        maxTokens: Int,
+        sampling: SamplingParameters,
+        cancel: CancelToken
+    ) throws -> String {
+        // Low temperature: the summary should report, not invent.
+        var careful = sampling
+        careful.temperature = 0.3
+        careful.topP = 0.9
+        careful.repeatPenalty = 1.1
+        let stops = request.stopSequences.filter { !$0.hasPrefix("\n") }
+
+        var summary = previous
+        var lines = messages.map { request.transcriptLine($0) }
+
+        while !lines.isEmpty {
+            if cancel.isCancelled { return summary }
+            var count = lines.count
+            var tokens = try promptTokens(request.summaryTurns(previous: summary, lines: Array(lines.prefix(count))))
+            while tokens.count > contextSize - maxTokens - 8 {
+                if count > 1 {
+                    count /= 2
+                } else if lines[0].count > 200 {
+                    lines[0] = String(lines[0].prefix(lines[0].count / 2))
+                } else {
+                    throw EngineError(message: "The context is too small to summarize.")
+                }
+                tokens = try promptTokens(request.summaryTurns(previous: summary, lines: Array(lines.prefix(count))))
+            }
+
+            var result = ""
+            try complete(tokens, maxTokens: maxTokens, sampling: careful, stops: stops, cancel: cancel) {
+                result += $0
+            }
+            if cancel.isCancelled { return summary }
+            summary = Self.endingAtSentence(result)
+            lines.removeFirst(count)
+        }
+        return summary
+    }
+
+    /// A summary cut off by the token limit is shortened to its last complete sentence.
+    private static func endingAtSentence(_ text: String) -> String {
+        let whole = text.trimmed
+        guard let end = whole.lastIndex(where: { ".!?…\"“”".contains($0) }),
+              whole.distance(from: whole.startIndex, to: end) > whole.count / 2
+        else { return whole }
+        return String(whole[...end])
+    }
+
+    private func promptTokens(_ turns: [PromptTurn]) throws -> [llama_token] {
+        guard let model else { throw EngineError.noModel }
+        let prompt = applyTemplate(turns)
+        let tokens = tokenize(prompt, vocab: llama_model_get_vocab(model))
+        if tokens.isEmpty {
+            throw EngineError.detailed("Tokenization returned 0 tokens for a prompt of \(prompt.utf8.count) bytes.")
+        }
+        return tokens
     }
 
     private func makeSampler(_ sampling: SamplingParameters, vocab: OpaquePointer) -> UnsafeMutablePointer<llama_sampler> {

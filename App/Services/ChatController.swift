@@ -112,7 +112,7 @@ final class ChatController {
             temperature: Float(settings.temperature),
             topP: Float(settings.topP),
             repeatPenalty: Float(settings.repeatPenalty),
-            maxContext: min(settings.maxContext, DeviceLimits.maxContext),
+            maxContext: settings.contextSize(modelBytes: model.size),
             maxReply: settings.maxReply
         )
 
@@ -123,11 +123,24 @@ final class ChatController {
         memoryWarned = false
         dismissError()
 
-        let stream = engine.generate(modelPath: model.url.path, prompt: request, sampling: sampling, cancel: token)
+        let revision = store.sessionRevision(chatID)
+        let stream = engine.generate(
+            modelPath: model.url.path, prompt: request, session: store.session(for: chatID),
+            summarize: settings.autoSummarize, sampling: sampling, cancel: token)
         Task {
             do {
-                for try await piece in stream {
-                    store.update(messageID, in: chatID) { $0.text += piece }
+                for try await event in stream {
+                    switch event {
+                    case .text(let piece):
+                        store.update(messageID, in: chatID) { $0.text += piece }
+                    case .session(let session):
+                        // Not if the user changed the history in the meantime.
+                        if store.sessionRevision(chatID) == revision {
+                            store.saveSession(session, for: chatID)
+                        }
+                    case .notice(let notice):
+                        fail(notice, in: chatID)
+                    }
                 }
             } catch {
                 var message = error.localizedDescription
@@ -163,15 +176,5 @@ final class ChatController {
         activeChat = nil
         activeMessage = nil
         cancelToken = nil
-    }
-}
-
-enum DeviceLimits {
-    /// Upper bound for the context slider, so a large value cannot exhaust RAM.
-    static var maxContext: Int {
-        let gigabytes = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
-        if gigabytes < 5 { return 2048 }
-        if gigabytes < 7 { return 4096 }
-        return 8192
     }
 }

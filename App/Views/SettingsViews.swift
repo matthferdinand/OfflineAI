@@ -24,7 +24,7 @@ struct SettingsView: View {
                     } label: {
                         LabeledContent("Persona", value: store.activePersona.name)
                     }
-                    NavigationLink("Sampling and memory") {
+                    NavigationLink("Chat Settings") {
                         SamplingSettingsView()
                     }
                 }
@@ -67,6 +67,7 @@ struct SettingsView: View {
 
 struct SamplingSettingsView: View {
     @Environment(AppStore.self) private var store
+    @Environment(ModelLibrary.self) private var library
 
     var body: some View {
         @Bindable var store = store
@@ -77,25 +78,41 @@ struct SamplingSettingsView: View {
                 slider("Repetition penalty", value: $store.settings.repeatPenalty, range: 1...1.5, step: 0.01, decimals: 2)
             }
             Section {
-                slider("Max context tokens", value: intBinding($store.settings.maxContext),
-                       range: 1024...Double(DeviceLimits.maxContext), step: 512, decimals: 0)
+                slider("Max context tokens", value: contextBinding,
+                       range: 1024...Double(AppSettings.maxContextTokens), step: 512, decimals: 0)
                 slider("Max reply tokens", value: intBinding($store.settings.maxReply),
                        range: 64...1024, step: 32, decimals: 0)
             } footer: {
-                Text("The oldest messages are left out of the prompt automatically when a chat no longer fits. They stay visible in the chat. A larger context uses more memory.")
+                Text("The oldest messages are left out of the prompt automatically when a chat no longer fits. They stay visible in the chat. A larger context uses more memory. Until you move the slider, it is 6144 for models under 3.5 GB and 4096 for larger ones.")
+            }
+            Section {
+                Toggle("Auto-Summarize Older Messages", isOn: $store.settings.autoSummarize)
+            } footer: {
+                Text("Before old messages are left out, the model writes them into a short story summary that stays in the prompt. That reply takes noticeably longer.")
             }
             Button("Reset to defaults") {
                 let defaults = AppSettings()
                 store.settings.temperature = defaults.temperature
                 store.settings.topP = defaults.topP
                 store.settings.repeatPenalty = defaults.repeatPenalty
-                store.settings.maxContext = defaults.maxContext
+                store.settings.contextTokens = nil
+                store.settings.autoSummarize = defaults.autoSummarize
                 store.settings.maxReply = defaults.maxReply
             }
         }
-        .navigationTitle("Sampling")
+        .navigationTitle("Chat Settings")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { store.saveSettings() }
+    }
+
+    private var contextBinding: Binding<Double> {
+        Binding(
+            get: {
+                let size = library.model(named: store.settings.modelFile)?.size
+                return Double(store.settings.contextSize(modelBytes: size))
+            },
+            set: { store.settings.contextTokens = Int($0) }
+        )
     }
 
     private func intBinding(_ source: Binding<Int>) -> Binding<Double> {

@@ -57,7 +57,16 @@ App/Views                SwiftUI screens
 Long-press a message and choose **Pin to Memory**, or edit a character and use the **Memories**
 section. Memories are part of the system prompt, so they are never trimmed.
 
+## Long chats
+
+The model's KV cache is kept between replies, so only new text is processed. It is stored in
+8-bit (`q8_0`) where the model allows it. When a chat no longer fits, about a quarter of the
+context is freed at once and, with **Auto-Summarize Older Messages** on, summarized first.
+Reopening the app, switching character or persona, pinning a memory or editing the card
+processes the whole prompt once more.
+
 ## Privacy notes
+
 
 - Chats are stored as JSON inside the app's sandbox with iOS file protection.
 - Chats and characters are part of a normal iPhone/iCloud device backup if you have backups
