@@ -32,7 +32,7 @@ Models are not included. Get a quantized chat model in `.gguf` format, then in t
 |---|---|
 | 4 GB | 1B model, Q4_K_M (under 1 GB) |
 | 6 GB | 2–3B model, Q4_K_M (about 2 GB) |
-| 8 GB or more | 3–8B model, Q4_K_M (2–5 GB) |
+| 8 GB or more | 3B model, Q4_K_M (about 2 GB); 8B (about 4.9 GB) may run out of memory |
 
 For German, pick a model that is known to handle German well (for example recent Qwen,
 Llama or Gemma instruct or roleplay variants). Very small models write noticeably weaker German.
@@ -51,6 +51,11 @@ App/Models               Characters, personas, messages, settings
 App/Services             Storage, model files, app lock, generation control
 App/Views                SwiftUI screens
 ```
+
+## Core memories
+
+Long-press a message and choose **Pin to Memory**, or edit a character and use the **Memories**
+section. Memories are part of the system prompt, so they are never trimmed.
 
 ## Privacy notes
 

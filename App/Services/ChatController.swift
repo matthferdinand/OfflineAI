@@ -8,7 +8,9 @@ final class ChatController {
     /// Character whose reply is being generated, if any.
     private(set) var activeChat: UUID?
     private(set) var activeMessage: UUID?
-    var errorMessage: String?
+    /// Shown inside the chat it belongs to, until dismissed or retried.
+    private(set) var errorMessage: String?
+    private(set) var errorChat: UUID?
 
     var isGenerating: Bool { activeChat != nil }
 
@@ -16,6 +18,7 @@ final class ChatController {
     @ObservationIgnored private let library: ModelLibrary
     @ObservationIgnored private let engine = LlamaEngine()
     @ObservationIgnored private var cancelToken: CancelToken?
+    @ObservationIgnored private var memoryWarned = false
 
     init(store: AppStore, library: ModelLibrary) {
         self.store = store
@@ -26,7 +29,7 @@ final class ChatController {
     @discardableResult
     func send(_ text: String, to chatID: UUID) -> Bool {
         let text = text.trimmed
-        guard !text.isEmpty, !isGenerating, selectedModel() != nil else { return false }
+        guard !text.isEmpty, !isGenerating, selectedModel(for: chatID) != nil else { return false }
         store.append(ChatMessage(role: .user, variants: [text]), to: chatID)
         store.saveChat(chatID)
 
@@ -38,7 +41,7 @@ final class ChatController {
 
     /// Adds another alternative to the latest AI reply.
     func regenerate(_ messageID: UUID, in chatID: UUID) {
-        guard !isGenerating, selectedModel() != nil else { return }
+        guard !isGenerating, selectedModel(for: chatID) != nil else { return }
         store.update(messageID, in: chatID) { message in
             message.variants.append("")
             message.selected = message.variants.count - 1
@@ -48,14 +51,31 @@ final class ChatController {
 
     /// Replies to a user message that has no answer yet (after a delete or an error).
     func reply(in chatID: UUID) {
-        guard !isGenerating, selectedModel() != nil else { return }
+        guard !isGenerating, selectedModel(for: chatID) != nil else { return }
         let message = ChatMessage(role: .assistant, variants: [""])
         store.append(message, to: chatID)
         generate(message.id, in: chatID)
     }
 
-    func stop() {
-        cancelToken?.cancel()
+    /// `reason` is nil when the user pressed Stop; otherwise it is shown in the chat.
+    func stop(reason: String? = nil) {
+        cancelToken?.cancel(reason: reason)
+    }
+
+    /// Loading a big model often triggers this. Stopping would not free any memory, so the
+    /// reply carries on and the warning is only mentioned if it then fails.
+    func noteMemoryWarning() {
+        if isGenerating { memoryWarned = true }
+    }
+
+    func dismissError() {
+        errorMessage = nil
+        errorChat = nil
+    }
+
+    private func fail(_ message: String, in chatID: UUID) {
+        errorMessage = message
+        errorChat = chatID
     }
 
     func unloadModel() {
@@ -63,22 +83,25 @@ final class ChatController {
         engine.unload()
     }
 
-    private func selectedModel() -> ModelFile? {
+    private func selectedModel(for chatID: UUID) -> ModelFile? {
         guard let model = library.model(named: store.settings.modelFile) else {
-            errorMessage = EngineError.noModel.errorDescription
+            fail(EngineError.noModel.message, in: chatID)
             return nil
         }
         // A model bigger than most of the RAM gets the app killed by iOS, so refuse it up front.
         let ram = Int64(ProcessInfo.processInfo.physicalMemory)
         if model.size > ram / 10 * 7 {
-            errorMessage = "\(model.id) (\(model.sizeText)) is too large for this iPhone's memory. Use a smaller quantization or model."
+            fail("\(model.id) (\(model.sizeText)) is too large for this iPhone's memory. Use a smaller quantization or model.", in: chatID)
             return nil
         }
         return model
     }
 
     private func generate(_ messageID: UUID, in chatID: UUID) {
-        guard let model = selectedModel(), let card = store.character(chatID) else { return }
+        guard let model = selectedModel(for: chatID), let card = store.character(chatID) else {
+            finish(messageID, in: chatID, token: nil)
+            return
+        }
 
         // History is everything before the reply being written.
         let history = Array(store.messages(for: chatID).prefix { $0.id != messageID })
@@ -97,7 +120,8 @@ final class ChatController {
         cancelToken = token
         activeChat = chatID
         activeMessage = messageID
-        errorMessage = nil
+        memoryWarned = false
+        dismissError()
 
         let stream = engine.generate(modelPath: model.url.path, prompt: request, sampling: sampling, cancel: token)
         Task {
@@ -106,13 +130,18 @@ final class ChatController {
                     store.update(messageID, in: chatID) { $0.text += piece }
                 }
             } catch {
-                errorMessage = error.localizedDescription
+                var message = error.localizedDescription
+                if memoryWarned { message += "\niOS sent a memory warning during this reply." }
+                fail(message, in: chatID)
             }
-            finish(messageID, in: chatID)
+            finish(messageID, in: chatID, token: token)
         }
     }
 
-    private func finish(_ messageID: UUID, in chatID: UUID) {
+    private func finish(_ messageID: UUID, in chatID: UUID, token: CancelToken?) {
+        if let reason = token?.reason {
+            fail("Generation was interrupted: \(reason).", in: chatID)
+        }
         var removeMessage = false
         store.update(messageID, in: chatID) { message in
             let text = message.text.trimmed

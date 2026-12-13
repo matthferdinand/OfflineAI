@@ -19,6 +19,29 @@ struct CharacterCard: Identifiable, Codable, Hashable {
     var greeting = ""
     var exampleDialogue = ""
     var systemPrompt = ""
+    /// Facts that are always part of the prompt, however long the chat gets.
+    var coreMemories: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, avatar, language, personality, scenario, greeting, exampleDialogue, systemPrompt, coreMemories
+    }
+}
+
+extension CharacterCard {
+    // Characters saved before core memories existed have no such key and must still load.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        avatar = try values.decodeIfPresent(Data.self, forKey: .avatar)
+        language = try values.decode(ChatLanguage.self, forKey: .language)
+        personality = try values.decode(String.self, forKey: .personality)
+        scenario = try values.decode(String.self, forKey: .scenario)
+        greeting = try values.decode(String.self, forKey: .greeting)
+        exampleDialogue = try values.decode(String.self, forKey: .exampleDialogue)
+        systemPrompt = try values.decode(String.self, forKey: .systemPrompt)
+        coreMemories = try values.decodeIfPresent([String].self, forKey: .coreMemories) ?? []
+    }
 }
 
 struct Persona: Identifiable, Codable, Hashable {

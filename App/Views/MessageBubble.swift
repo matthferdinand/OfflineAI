@@ -9,6 +9,7 @@ struct MessageBubble: View {
     let previous: () -> Void
     let next: () -> Void
     let edit: () -> Void
+    let pin: () -> Void
     let delete: () -> Void
 
     private var isUser: Bool { message.role == .user }
@@ -26,6 +27,7 @@ struct MessageBubble: View {
                     Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
                     if !isStreaming {
                         Button("Edit", systemImage: "pencil", action: edit)
+                        Button("Pin to Memory", systemImage: "pin", action: pin)
                     }
                     Button("Delete", systemImage: "trash", role: .destructive, action: delete)
                 }
@@ -87,9 +89,11 @@ enum RoleplayText {
 struct MessageEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String
+    let title: String
     let save: (String) -> Void
 
-    init(text: String, save: @escaping (String) -> Void) {
+    init(title: String = "Edit Message", text: String, save: @escaping (String) -> Void) {
+        self.title = title
         _draft = State(initialValue: text)
         self.save = save
     }
@@ -98,7 +102,7 @@ struct MessageEditorView: View {
         NavigationStack {
             TextEditor(text: $draft)
                 .padding()
-                .navigationTitle("Edit Message")
+                .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {

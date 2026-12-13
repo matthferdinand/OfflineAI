@@ -31,14 +31,14 @@ struct OfflineAIChatApp: App {
                 .onAppear { lock.scenePhaseChanged(to: .active) }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                    chat.stop()
+                    chat.noteMemoryWarning()
                 }
         }
         .onChange(of: scenePhase) { _, phase in
             lock.scenePhaseChanged(to: phase)
             // iOS kills apps that use the GPU in the background.
             if phase == .background {
-                chat.stop()
+                chat.stop(reason: "the app went to the background")
             }
             if phase == .active { library.refresh() }
         }

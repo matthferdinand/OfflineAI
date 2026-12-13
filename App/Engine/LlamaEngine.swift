@@ -1,43 +1,70 @@
 import Foundation
 import llama
+import os.proc
 
 /// Thread-safe stop flag shared between the UI and the inference queue.
 final class CancelToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
+    private var why: String?
 
     var isCancelled: Bool {
         lock.lock(); defer { lock.unlock() }
         return cancelled
     }
 
-    func cancel() {
+    /// Set when something other than the user stopped the generation.
+    var reason: String? {
         lock.lock(); defer { lock.unlock() }
+        return why
+    }
+
+    func cancel(reason: String? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        guard !cancelled else { return }
         cancelled = true
+        why = reason
     }
 }
 
-enum EngineError: LocalizedError {
-    case modelLoadFailed
-    case contextFailed
-    case noModel
-    case promptTooLong
-    case decodeFailed(Int32)
+/// Keeps llama.cpp's latest error lines, so a failure can show the real cause in the chat.
+final class LlamaLog: @unchecked Sendable {
+    static let shared = LlamaLog()
+    private let lock = NSLock()
+    private var lines: [String] = []
 
-    var errorDescription: String? {
-        switch self {
-        case .modelLoadFailed:
-            return "This model could not be loaded. The file may be damaged, unsupported, or too large for this iPhone."
-        case .contextFailed:
-            return "Not enough memory for this context size. Lower “Max Context Tokens” in Settings."
-        case .noModel:
-            return "No model is loaded. Import a .gguf model in Settings."
-        case .promptTooLong:
-            return "The character card and your last message do not fit into the context. Raise “Max Context Tokens” or shorten them."
-        case .decodeFailed(let code):
-            return "The model failed while processing text (code \(code)). Try a lower context size."
-        }
+    func add(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        lines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        if lines.count > 6 { lines.removeFirst(lines.count - 6) }
     }
+
+    func clear() {
+        lock.lock(); defer { lock.unlock() }
+        lines = []
+    }
+
+    var recent: String {
+        lock.lock(); defer { lock.unlock() }
+        return lines.joined(separator: "\n")
+    }
+}
+
+struct EngineError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+
+    /// `message` plus llama.cpp's own error lines and the memory still available to the app.
+    static func detailed(_ message: String) -> EngineError {
+        var text = message
+        let free = os_proc_available_memory()
+        if free > 0 { text += "\nFree app memory: \(free / 1_048_576) MB" }
+        let log = LlamaLog.shared.recent
+        if !log.isEmpty { text += "\nllama.cpp: \(log)" }
+        return EngineError(message: text)
+    }
+
+    static let noModel = EngineError(message: "No model is loaded. Import a .gguf model in Settings.")
 }
 
 struct SamplingParameters: Sendable {
@@ -61,14 +88,15 @@ final class LlamaEngine: @unchecked Sendable {
     private var batch: OpaquePointer?
     private var loadedPath: String?
     private var requestedContext = 0
-    /// Tokens currently held in the context's memory, so an unchanged prompt prefix is reused.
-    private var cached: [llama_token] = []
 
-    private static let batchSize = 256
+    private static let batchSize = 512
 
     init() {
         queue.async {
-            llama_log_set({ _, _, _ in }, nil)
+            llama_log_set({ level, text, _ in
+                guard level == GGML_LOG_LEVEL_ERROR, let text else { return }
+                LlamaLog.shared.add(String(cString: text))
+            }, nil)
             llama_backend_init()
         }
     }
@@ -84,7 +112,6 @@ final class LlamaEngine: @unchecked Sendable {
         if let context { llama_free(context) }
         batch = nil
         context = nil
-        cached = []
         requestedContext = 0
     }
 
@@ -107,7 +134,8 @@ final class LlamaEngine: @unchecked Sendable {
         #endif
 
         guard let loaded = llama_model_load_from_file(path, params) else {
-            throw EngineError.modelLoadFailed
+            throw EngineError.detailed(
+                "The model could not be loaded. The file may be damaged, unsupported, or too large for this iPhone.")
         }
         model = loaded
         loadedPath = path
@@ -121,12 +149,14 @@ final class LlamaEngine: @unchecked Sendable {
         var params = llama_context_default_params()
         params.n_ctx = UInt32(size)
         params.n_batch = UInt32(Self.batchSize)
+        params.n_ubatch = UInt32(Self.batchSize)
         let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount - 2)))
         params.n_threads = threads
         params.n_threads_batch = threads
 
         guard let created = llama_init_from_model(model, params) else {
-            throw EngineError.contextFailed
+            throw EngineError.detailed(
+                "Could not create a \(size)-token context, most likely out of memory. Lower “Max Context Tokens” or use a smaller model.")
         }
         context = created
         batch = llama_batch_ext_init(created)
@@ -136,6 +166,7 @@ final class LlamaEngine: @unchecked Sendable {
     // MARK: - Generation
 
     /// Loads the model if needed and streams the reply piece by piece.
+    /// Finishes with an error if no text at all could be produced.
     func generate(
         modelPath: String,
         prompt: PromptRequest,
@@ -145,12 +176,15 @@ final class LlamaEngine: @unchecked Sendable {
         AsyncThrowingStream { continuation in
             continuation.onTermination = { _ in cancel.cancel() }
             queue.async {
+                LlamaLog.shared.clear()
                 do {
                     try self.run(modelPath: modelPath, request: prompt, sampling: sampling, cancel: cancel) {
                         continuation.yield($0)
                     }
                     continuation.finish()
                 } catch {
+                    // A context that failed once can stay broken, so build a new one next time.
+                    self.freeContext()
                     continuation.finish(throwing: error)
                 }
             }
@@ -176,8 +210,23 @@ final class LlamaEngine: @unchecked Sendable {
 
         let tokens = try fittedPrompt(request, vocab: vocab, limit: contextSize - replyBudget - 4)
 
-        try feed(tokens, context: context, batch: batch, cancel: cancel)
-        if cancel.isCancelled { return }
+        // Every reply starts from an empty KV cache.
+        llama_memory_clear(llama_get_memory(context), true)
+
+        let chunk = max(1, Int(llama_n_ubatch(context)))
+        var position = 0
+        while position < tokens.count {
+            if cancel.isCancelled { return }
+            let end = min(position + chunk, tokens.count)
+            try decode(Array(tokens[position..<end]), at: position, context: context, batch: batch)
+            position = end
+        }
+
+        // GPU work is asynchronous: a failure only shows up once the result is read.
+        guard let logits = llama_get_logits_ith(context, -1), !logits[0].isNaN else {
+            throw EngineError.detailed(
+                "The model produced no output for the prompt (\(tokens.count) tokens). This usually means the iPhone ran out of GPU memory.")
+        }
 
         let chain = makeSampler(sampling, vocab: vocab)
         defer { llama_sampler_free(chain) }
@@ -188,37 +237,81 @@ final class LlamaEngine: @unchecked Sendable {
 
         var text = UTF8Accumulator()
         var filter = StopSequenceFilter(stops: request.stopSequences)
+        var sawText = false
+        var emitted = false
+        var earlyEnds = 0
+        var sampled: [llama_token] = []
+        var ending = "the reply limit was reached"
 
-        for _ in 0..<replyBudget {
-            if cancel.isCancelled { break }
+        while sampled.count < replyBudget {
+            if cancel.isCancelled { return }
 
             let token = llama_sampler_sample(chain, context, -1)
-            if llama_vocab_is_eog(vocab, token) { break }
+            if llama_vocab_is_eog(vocab, token) {
+                // An end-of-turn before any text would leave an empty reply: draw again.
+                if !sawText && earlyEnds < 8 {
+                    earlyEnds += 1
+                    continue
+                }
+                ending = "the model ended its turn (token \(token))"
+                break
+            }
+            sampled.append(token)
 
-            let out = filter.push(text.append(piece(of: token, vocab: vocab)))
-            if !out.isEmpty { emit(out) }
-            if filter.didStop { break }
+            var next = text.append(piece(of: token, vocab: vocab))
+            if !sawText {
+                next = String(next.drop(while: { $0.isWhitespace }))
+                sawText = !next.isEmpty
+            }
+            let out = filter.push(next)
+            if !out.isEmpty {
+                emit(out)
+                emitted = true
+            }
+            if filter.didStop {
+                ending = "a stop sequence appeared"
+                break
+            }
 
-            if cached.count + 1 >= contextSize { break }
-            try decode([token], at: cached.count, context: context, batch: batch)
+            if position + 1 >= contextSize {
+                ending = "the context is full"
+                break
+            }
+            try decode([token], at: position, context: context, batch: batch)
+            position += 1
         }
 
         let rest = filter.flush()
-        if !rest.isEmpty { emit(rest) }
+        if !rest.isEmpty {
+            emit(rest)
+            emitted = true
+        }
+
+        if !emitted {
+            let ids = sampled.prefix(8).map { String($0) }.joined(separator: ", ")
+            throw EngineError.detailed(
+                "The model returned no text: \(ending). Prompt tokens: \(tokens.count). Generated tokens: \(sampled.count) [\(ids)].")
+        }
     }
 
     /// Renders the prompt, dropping the oldest messages until it fits into `limit` tokens.
     private func fittedPrompt(_ request: PromptRequest, vocab: OpaquePointer, limit: Int) throws -> [llama_token] {
-        func render(dropping: Int, examples: Bool) -> [llama_token] {
+        func render(dropping: Int, examples: Bool) throws -> [llama_token] {
             let turns = request.turns(dropping: dropping, includeExamples: examples)
-            return tokenize(applyTemplate(turns), vocab: vocab)
+            let prompt = applyTemplate(turns)
+            let tokens = tokenize(prompt, vocab: vocab)
+            if tokens.isEmpty {
+                throw EngineError.detailed("Tokenization returned 0 tokens for a prompt of \(prompt.utf8.count) bytes.")
+            }
+            return tokens
         }
 
-        let full = render(dropping: 0, examples: true)
+        let full = try render(dropping: 0, examples: true)
         if full.count <= limit { return full }
 
         // The newest message is always kept.
         let maxDrop = max(0, request.history.count - 1)
+        var smallest = full.count
         for examples in [true, false] {
             // Binary search for the smallest number of dropped messages that fits.
             var low = 0
@@ -226,7 +319,8 @@ final class LlamaEngine: @unchecked Sendable {
             var best: [llama_token]?
             while low <= high {
                 let mid = (low + high) / 2
-                let candidate = render(dropping: mid, examples: examples)
+                let candidate = try render(dropping: mid, examples: examples)
+                smallest = min(smallest, candidate.count)
                 if candidate.count <= limit {
                     best = candidate
                     high = mid - 1
@@ -236,52 +330,36 @@ final class LlamaEngine: @unchecked Sendable {
             }
             if let best { return best }
         }
-        throw EngineError.promptTooLong
-    }
-
-    /// Processes the prompt, reusing whatever prefix is already in memory.
-    private func feed(_ tokens: [llama_token], context: OpaquePointer, batch: OpaquePointer, cancel: CancelToken) throws {
-        var common = 0
-        while common < cached.count, common < tokens.count, cached[common] == tokens[common] {
-            common += 1
-        }
-        // At least one token must be decoded again to produce fresh logits.
-        common = min(common, max(0, tokens.count - 1))
-
-        let memory = llama_get_memory(context)
-        if common > 0, llama_memory_seq_rm(memory, 0, llama_pos(common), -1) {
-            cached.removeSubrange(common...)
-        } else {
-            // Some architectures cannot remove part of a sequence: start over.
-            llama_memory_clear(memory, true)
-            cached = []
-        }
-
-        var start = cached.count
-        while start < tokens.count {
-            if cancel.isCancelled { return }
-            let end = min(start + Self.batchSize, tokens.count)
-            try decode(Array(tokens[start..<end]), at: start, context: context, batch: batch)
-            start = end
-        }
+        throw EngineError(message:
+            "The character card, core memories and your last message need \(smallest) tokens, but only \(limit) are available. Raise “Max Context Tokens” or shorten them.")
     }
 
     private func decode(_ tokens: [llama_token], at position: Int, context: OpaquePointer, batch: OpaquePointer) throws {
         llama_batch_ext_clear(batch)
         for (offset, token) in tokens.enumerated() {
             let index = llama_batch_ext_add_token(batch, 0, token)
-            if index < 0 { throw EngineError.decodeFailed(index) }
+            if index < 0 {
+                throw EngineError.detailed("Could not add a token to the batch (code \(index)).")
+            }
             var pos = llama_pos(position + offset)
             llama_batch_ext_set_pos(batch, index, &pos)
             llama_batch_ext_set_output_logits(batch, index, offset == tokens.count - 1)
         }
+        // llama_process(DECODE) is b13171's replacement for the deprecated llama_decode.
         let status = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
         if status != 0 {
-            llama_memory_clear(llama_get_memory(context), true)
-            cached = []
-            throw EngineError.decodeFailed(status)
+            let meaning: String
+            switch status {
+            case 1: meaning = "no free KV cache slot"
+            case 2: meaning = "aborted"
+            case -1: meaning = "invalid batch"
+            case -2: meaning = "memory allocation failed"
+            case -3: meaning = "GPU/CPU compute failed"
+            default: meaning = "fatal error"
+            }
+            throw EngineError.detailed(
+                "llama_decode failed with code \(status) (\(meaning)) at token \(position), batch of \(tokens.count).")
         }
-        cached.append(contentsOf: tokens)
     }
 
     private func makeSampler(_ sampling: SamplingParameters, vocab: OpaquePointer) -> UnsafeMutablePointer<llama_sampler> {

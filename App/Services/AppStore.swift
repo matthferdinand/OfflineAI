@@ -59,6 +59,16 @@ final class AppStore {
         saveCharacters()
     }
 
+    func addMemory(_ memory: String, to id: UUID) {
+        let text = memory.trimmed
+        guard !text.isEmpty,
+              let index = characters.firstIndex(where: { $0.id == id }),
+              !characters[index].coreMemories.contains(text)
+        else { return }
+        characters[index].coreMemories.append(text)
+        saveCharacters()
+    }
+
     /// Adds the starter characters back if they were deleted.
     func restoreStarterCharacters() {
         let names = Set(characters.map(\.name))

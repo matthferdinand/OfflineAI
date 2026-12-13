@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     @Environment(AppStore.self) private var store
@@ -8,6 +9,7 @@ struct ChatView: View {
 
     @State private var draft = ""
     @State private var editing: ChatMessage?
+    @State private var pinning: ChatMessage?
     @State private var confirmReset = false
     @State private var showPersonas = false
     @State private var showSampling = false
@@ -25,6 +27,9 @@ struct ChatView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(messages) { message in
                         bubble(message)
+                    }
+                    if chat.errorChat == characterID, let error = chat.errorMessage {
+                        errorBanner(error)
                     }
                     if messages.last?.role == .user && !chat.isGenerating {
                         Button("Get reply", systemImage: "arrow.clockwise") {
@@ -44,6 +49,9 @@ struct ChatView: View {
             }
             .onChange(of: messages.last?.text) { _, _ in
                 proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onChange(of: chat.errorMessage) { _, _ in
+                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
         .safeAreaInset(edge: .bottom) { inputBar }
@@ -79,14 +87,37 @@ struct ChatView: View {
                 store.resetChat(characterID)
             }
         }
-        .alert(
-            "Something went wrong",
-            isPresented: Binding(get: { chat.errorMessage != nil }, set: { if !$0 { chat.errorMessage = nil } })
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(chat.errorMessage ?? "")
+        .sheet(item: $pinning) { message in
+            MessageEditorView(title: "Pin to Memory", text: summary(of: message)) { memory in
+                store.addMemory(memory, to: characterID)
+            }
         }
+    }
+
+    private func summary(of message: ChatMessage) -> String {
+        let speaker = message.role == .user
+            ? store.activePersona.name
+            : store.character(characterID)?.name ?? "Character"
+        return MemorySummary.make(from: message.text, speaker: speaker)
+    }
+
+    private func errorBanner(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Reply problem", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .foregroundStyle(.red)
+            Text(text)
+                .font(.footnote)
+                .textSelection(.enabled)
+            HStack {
+                Button("Copy") { UIPasteboard.general.string = text }
+                Button("Dismiss") { chat.dismissError() }
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func bubble(_ message: ChatMessage) -> some View {
@@ -106,6 +137,7 @@ struct ChatView: View {
                 }
             },
             edit: { editing = message },
+            pin: { pinning = message },
             delete: {
                 if isStreaming { chat.stop() }
                 store.deleteMessage(message.id, in: characterID)

@@ -72,15 +72,15 @@ struct SamplingSettingsView: View {
         @Bindable var store = store
         Form {
             Section {
-                slider("Temperature", value: $store.settings.temperature, range: 0...2, step: 0.05, format: "%.2f")
-                slider("Top-P", value: $store.settings.topP, range: 0.05...1, step: 0.05, format: "%.2f")
-                slider("Repetition penalty", value: $store.settings.repeatPenalty, range: 1...1.5, step: 0.01, format: "%.2f")
+                slider("Temperature", value: $store.settings.temperature, range: 0...2, step: 0.05, decimals: 2)
+                slider("Top-P", value: $store.settings.topP, range: 0.05...1, step: 0.05, decimals: 2)
+                slider("Repetition penalty", value: $store.settings.repeatPenalty, range: 1...1.5, step: 0.01, decimals: 2)
             }
             Section {
                 slider("Max context tokens", value: intBinding($store.settings.maxContext),
-                       range: 1024...Double(DeviceLimits.maxContext), step: 512, format: "%.0f")
+                       range: 1024...Double(DeviceLimits.maxContext), step: 512, decimals: 0)
                 slider("Max reply tokens", value: intBinding($store.settings.maxReply),
-                       range: 64...1024, step: 32, format: "%.0f")
+                       range: 64...1024, step: 32, decimals: 0)
             } footer: {
                 Text("The oldest messages are left out of the prompt automatically when a chat no longer fits. They stay visible in the chat. A larger context uses more memory.")
             }
@@ -106,9 +106,11 @@ struct SamplingSettingsView: View {
     }
 
     private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>,
-                        step: Double, format: String) -> some View {
-        VStack(alignment: .leading) {
-            LabeledContent(title, value: String(format: format, value.wrappedValue))
+                        step: Double, decimals: Int) -> some View {
+        // `formatted` follows the iPhone's region, e.g. "0,80" on a German one.
+        let shown = value.wrappedValue.formatted(.number.precision(.fractionLength(decimals)).grouping(.never))
+        return VStack(alignment: .leading) {
+            LabeledContent(title, value: shown)
             Slider(value: value, in: range, step: step)
                 .accessibilityLabel(title)
         }

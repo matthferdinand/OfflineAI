@@ -71,6 +71,11 @@ enum PromptBuilder {
         add(german ? "Persönlichkeit von \(character.name)" : "\(character.name)'s personality", character.personality)
         add(german ? "Szenario" : "Scenario", character.scenario)
 
+        // Part of the system prompt, which is never trimmed.
+        let memories = character.coreMemories.map(fill).filter { !$0.isEmpty }
+        add(german ? "Kernerinnerungen (immer wahr, vergiss sie nie)" : "Core memories (always true, never forget them)",
+            memories.map { "- " + $0 }.joined(separator: "\n"))
+
         var about: [String] = ["Name: " + userName]
         if !persona.pronouns.trimmed.isEmpty {
             about.append((german ? "Pronomen: " : "Pronouns: ") + persona.pronouns.trimmed)

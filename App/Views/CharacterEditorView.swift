@@ -7,9 +7,16 @@ struct CharacterEditorView: View {
 
     @State private var card: CharacterCard
     @State private var photo: PhotosPickerItem?
+    @State private var memories: [MemoryItem]
+
+    private struct MemoryItem: Identifiable {
+        let id = UUID()
+        var text: String
+    }
 
     init(card: CharacterCard) {
         _card = State(initialValue: card)
+        _memories = State(initialValue: card.coreMemories.map { MemoryItem(text: $0) })
     }
 
     var body: some View {
@@ -34,6 +41,7 @@ struct CharacterEditorView: View {
                         ForEach(ChatLanguage.allCases) { Text($0.label).tag($0) }
                     }
                 }
+                memorySection
                 field("Personality", text: $card.personality)
                 field("Scenario", text: $card.scenario)
                 field("Greeting", text: $card.greeting)
@@ -49,6 +57,7 @@ struct CharacterEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        card.coreMemories = memories.map(\.text.trimmed).filter { !$0.isEmpty }
                         store.upsert(card)
                         dismiss()
                     }
@@ -63,6 +72,21 @@ struct CharacterEditorView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var memorySection: some View {
+        Section {
+            ForEach($memories) { $memory in
+                TextField("e.g. My birthday is November 21", text: $memory.text, axis: .vertical)
+                    .lineLimit(1...6)
+            }
+            .onDelete { memories.remove(atOffsets: $0) }
+            Button("Add memory", systemImage: "plus") { memories.append(MemoryItem(text: "")) }
+        } header: {
+            Text("Memories")
+        } footer: {
+            Text("Always included in the prompt, even after old messages drop off. Swipe to delete. Each memory uses some context.")
         }
     }
 
